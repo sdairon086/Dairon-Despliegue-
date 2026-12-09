@@ -8,6 +8,8 @@ import {
   Gift,
   Heart,
   LoaderCircle,
+  LogIn,
+  LogOut,
   LockKeyhole,
   Menu,
   Pencil,
@@ -77,7 +79,12 @@ function App() {
   const [inspirationError, setInspirationError] = useState("");
   const [query, setQuery] = useState("");
   const [adminOpen, setAdminOpen] = useState(false);
-  const [adminKey, setAdminKey] = useState("");
+  const [adminToken, setAdminToken] = useState(
+    () => sessionStorage.getItem("noche-buena-admin-token") || "",
+  );
+  const [loginEmail, setLoginEmail] = useState("");
+  const [loginPassword, setLoginPassword] = useState("");
+  const [loggingIn, setLoggingIn] = useState(false);
   const [form, setForm] = useState<ProductForm>(emptyForm);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
@@ -136,6 +143,39 @@ function App() {
     setEditingId(null);
   }
 
+  function clearAdminSession() {
+    sessionStorage.removeItem("noche-buena-admin-token");
+    setAdminToken("");
+    setLoginPassword("");
+    clearForm();
+  }
+
+  async function loginAdmin(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setLoggingIn(true);
+    setNotice("");
+    try {
+      const session = await request<{ token: string }>("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: loginEmail, password: loginPassword }),
+      });
+      sessionStorage.setItem("noche-buena-admin-token", session.token);
+      setAdminToken(session.token);
+      setLoginPassword("");
+      setNotice("Sesión iniciada. Ya puedes administrar los productos.");
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "No se pudo iniciar sesión.");
+    } finally {
+      setLoggingIn(false);
+    }
+  }
+
+  function logoutAdmin() {
+    clearAdminSession();
+    setNotice("Sesión cerrada.");
+  }
+
   async function saveProduct(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setSaving(true);
@@ -152,7 +192,7 @@ function App() {
           method: editingId ? "PUT" : "POST",
           headers: {
             "Content-Type": "application/json",
-            Authorization: `Bearer ${adminKey}`,
+            Authorization: `Bearer ${adminToken}`,
           },
           body: JSON.stringify(product),
         },
@@ -163,7 +203,9 @@ function App() {
       setNotice(editingId ? "Producto actualizado." : "Producto registrado.");
       clearForm();
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "No se pudo guardar el producto.");
+      const message = error instanceof Error ? error.message : "No se pudo guardar el producto.";
+      if (message.toLowerCase().includes("sesión")) clearAdminSession();
+      setNotice(message);
     } finally {
       setSaving(false);
     }
@@ -175,13 +217,15 @@ function App() {
     try {
       await request<void>(`/api/products/${product.id}`, {
         method: "DELETE",
-        headers: { Authorization: `Bearer ${adminKey}` },
+        headers: { Authorization: `Bearer ${adminToken}` },
       });
       setProducts((current) => current.filter((item) => item.id !== product.id));
       setNotice("Producto eliminado.");
       if (editingId === product.id) clearForm();
     } catch (error) {
-      setNotice(error instanceof Error ? error.message : "No se pudo eliminar el producto.");
+      const message = error instanceof Error ? error.message : "No se pudo eliminar el producto.";
+      if (message.toLowerCase().includes("sesión")) clearAdminSession();
+      setNotice(message);
     }
   }
 
@@ -364,21 +408,61 @@ function App() {
             <div className="admin-content">
               <div className="admin-intro">
                 <div><div className="eyebrow"><span className="eyebrow-line" /> GESTIÓN DE CATÁLOGO</div><h2>Tu tienda,<br /><em>siempre al día.</em></h2></div>
-                <p>Los cambios se guardan en la base de datos PostgreSQL del backend. La clave solo se mantiene en esta sesión del navegador.</p>
+                <p>El acceso es exclusivo para administración. Las sesiones duran ocho horas y se cierran al salir del navegador.</p>
               </div>
-              <label className="admin-key">
-                <LockKeyhole size={16} />
-                <input
-                  type="password"
-                  placeholder="Clave de administrador (ADMIN_API_KEY)"
-                  value={adminKey}
-                  onChange={(event) => setAdminKey(event.target.value)}
-                  autoComplete="new-password"
-                />
-                <span>NO SE GUARDA</span>
-              </label>
-              {notice && <div className={notice.toLowerCase().includes("no se pudo") || notice.toLowerCase().includes("válida") || notice.toLowerCase().includes("ingresa") ? "notice error-notice" : "notice"} role="status">{notice}<button onClick={() => setNotice("")} aria-label="Cerrar aviso"><X size={15} /></button></div>}
-              <div className="admin-layout">
+              {notice && (
+                <div
+                  className={/no se pudo|incorrectos|no es válida|venció/i.test(notice) ? "notice error-notice" : "notice"}
+                  role="status"
+                >
+                  {notice}
+                  <button onClick={() => setNotice("")} aria-label="Cerrar aviso"><X size={15} /></button>
+                </div>
+              )}
+              {!adminToken ? (
+                <div className="admin-auth">
+                  <div className="auth-copy">
+                    <span className="benefit-icon"><ShieldCheck size={20} /></span>
+                    <h3>Acceso privado</h3>
+                    <p>Inicia sesión con el correo y la contraseña de administrador configurados en el backend.</p>
+                    <small>No hay registro público. La cuenta de administración se configura mediante variables seguras del servidor.</small>
+                  </div>
+                  <form className="login-form" onSubmit={loginAdmin}>
+                    <div className="form-heading"><h3>Iniciar sesión</h3><span>SOLO ADMINISTRADOR</span></div>
+                    <label>Correo electrónico
+                      <input
+                        required
+                        type="email"
+                        autoComplete="username"
+                        value={loginEmail}
+                        onChange={(event) => setLoginEmail(event.target.value)}
+                        placeholder="admin@dairon.local"
+                      />
+                    </label>
+                    <label>Contraseña
+                      <input
+                        required
+                        type="password"
+                        autoComplete="current-password"
+                        value={loginPassword}
+                        onChange={(event) => setLoginPassword(event.target.value)}
+                        placeholder="Tu contraseña de administrador"
+                      />
+                    </label>
+                    <button className="button button-dark" type="submit" disabled={loggingIn}>
+                      {loggingIn ? <LoaderCircle className="spin" size={16} /> : <LogIn size={16} />}
+                      {loggingIn ? "Validando..." : "Entrar al panel"}
+                    </button>
+                    <p className="form-help">Las credenciales para Docker local están en el README. Cámbialas antes de producción.</p>
+                  </form>
+                </div>
+              ) : (
+                <>
+                  <div className="admin-session">
+                    <span><ShieldCheck size={16} /> Sesión de administrador activa</span>
+                    <button className="cancel-button" onClick={logoutAdmin}><LogOut size={15} /> Cerrar sesión</button>
+                  </div>
+                  <div className="admin-layout">
                 <form className="product-form" onSubmit={saveProduct}>
                   <div className="form-heading"><h3>{editingId ? "Editar diseño" : "Registrar un diseño"}</h3><span>{editingId ? `PRODUCTO #${editingId}` : "NUEVO PRODUCTO"}</span></div>
                   <label>Nombre del diseño<input required maxLength={120} value={form.name} onChange={(event) => updateForm("name", event.target.value)} placeholder="Ej. Navidad en familia" /></label>
@@ -389,13 +473,12 @@ function App() {
                   </div>
                   <label>URL de imagen<input required type="url" value={form.image_url} onChange={(event) => updateForm("image_url", event.target.value)} placeholder="https://..." /></label>
                   <div className="form-actions">
-                    <button className="button button-dark" type="submit" disabled={saving || !adminKey}>
+                    <button className="button button-dark" type="submit" disabled={saving}>
                       {saving ? <LoaderCircle className="spin" size={16} /> : editingId ? <Check size={16} /> : <Plus size={16} />}
                       {saving ? "Guardando..." : editingId ? "Guardar cambios" : "Registrar producto"}
                     </button>
                     {editingId && <button className="cancel-button" type="button" onClick={clearForm}>Cancelar</button>}
                   </div>
-                  {!adminKey && <p className="form-help">Ingresa la clave para habilitar las operaciones de escritura.</p>}
                 </form>
 
                 <div className="admin-products">
@@ -406,7 +489,7 @@ function App() {
                         <img src={product.image_url} alt="" />
                         <div className="admin-product-info"><b>{product.name}</b><span>#{product.id} · {formatter.format(Number(product.price))} · {product.stock} uds.</span></div>
                         <button className="icon-action" onClick={() => editProduct(product)} aria-label={`Editar ${product.name}`} title="Editar"><Pencil size={15} /></button>
-                        <button className="icon-action delete-action" onClick={() => void deleteProduct(product)} disabled={!adminKey} aria-label={`Eliminar ${product.name}`} title="Eliminar"><Trash2 size={15} /></button>
+                        <button className="icon-action delete-action" onClick={() => void deleteProduct(product)} aria-label={`Eliminar ${product.name}`} title="Eliminar"><Trash2 size={15} /></button>
                       </div>
                     ))}
                     {products.length === 0 && !loading && <p className="empty-admin">Aún no hay productos registrados.</p>}
@@ -419,7 +502,9 @@ function App() {
                     <div><b className="method delete">DELETE</b> Eliminar producto</div>
                   </div>
                 </div>
-              </div>
+                  </div>
+                </>
+              )}
             </div>
           )}
         </section>
@@ -427,7 +512,7 @@ function App() {
 
       <footer className="site-footer">
         <a className="brand footer-brand" href="#"><span className="brand-mark"><Gift size={18} /></span><span>NOCHE <b>BUENA</b><small>CAMISETAS PARA CELEBRAR</small></span></a>
-        <span>HECHO PARA COMPARTIR · © 2026 NOCHE BUENA</span>
+        <span>HECHO PARA COMPARTIR · © 2026 NOCHE BUENA · DESARROLLADO POR DAIRON</span>
         <a href="#coleccion">Volver arriba ↑</a>
       </footer>
 

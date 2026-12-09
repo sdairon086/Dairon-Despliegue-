@@ -20,8 +20,11 @@ services:
       context: ./backend
     environment:
       PORT: 3001
+      NODE_ENV: development
       DATABASE_URL: postgres://navidad:navidad_local@db:5432/navidad
-      ADMIN_API_KEY: ${ADMIN_API_KEY:-local-only-change-this-admin-key-2026}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@dairon.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-DaironLocal2026!}
+      JWT_SECRET: ${JWT_SECRET:-local-only-change-this-jwt-secret-2026-please-change}
       CORS_ORIGIN: http://localhost:5173,http://localhost:8080
     ports:
       - "3001:3001"

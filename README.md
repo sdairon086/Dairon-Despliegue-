@@ -13,16 +13,18 @@ docker compose up --build
 - Tienda: http://localhost:8080
 - API: http://localhost:3001/api/products
 - Salud del backend y conexión a base de datos: http://localhost:3001/api/health
-- Admin local: al abrir **Administración**, usa la clave `local-only-change-this-admin-key-2026`.
+- Login local: en **Administración**, usa `admin@dairon.local` y `DaironLocal2026!`.
 
-La clave predeterminada es únicamente para desarrollo local. Antes de desplegar, configura una clave aleatoria de al menos 24 caracteres en `ADMIN_API_KEY`. Por ejemplo, en PowerShell:
+Las credenciales y el secreto JWT predeterminados son solo para desarrollo local. El backend rechaza estos valores en producción. Antes de desplegar configura un correo, una contraseña exclusiva (12-72 bytes) y un secreto JWT aleatorio de al menos 32 bytes:
 
 ```powershell
-$env:ADMIN_API_KEY = "reemplaza-por-una-clave-aleatoria-larga"
-docker compose up --build
+$env:ADMIN_EMAIL = "tu-correo-de-admin@example.com"
+$env:ADMIN_PASSWORD = "usa-una-contrasena-larga-y-unica"
+$env:JWT_SECRET = "reemplaza-por-un-secreto-aleatorio-de-32-bytes-o-mas"
+docker compose up --build -d
 ```
 
-Los productos de ejemplo se insertan automáticamente la primera vez y quedan guardados en el volumen de PostgreSQL `navidad-db`.
+Los productos de ejemplo se insertan automáticamente la primera vez y quedan guardados en el volumen de PostgreSQL `navidad-db`. Reiniciar o recrear los contenedores conserva los datos; `docker compose down -v` elimina explícitamente el volumen y la base local.
 
 ## CRUD y API REST
 
@@ -30,12 +32,13 @@ Los productos de ejemplo se insertan automáticamente la primera vez y quedan gu
 | --- | --- | --- |
 | Listar camisetas | `GET /api/products` | Público |
 | Consultar una camiseta | `GET /api/products/:id` | Público |
-| Registrar una camiseta | `POST /api/products` | Bearer admin |
-| Actualizar una camiseta | `PUT /api/products/:id` | Bearer admin |
-| Eliminar una camiseta | `DELETE /api/products/:id` | Bearer admin |
+| Iniciar sesión de administrador | `POST /api/auth/login` | Credenciales |
+| Registrar una camiseta | `POST /api/products` | Bearer JWT |
+| Actualizar una camiseta | `PUT /api/products/:id` | Bearer JWT |
+| Eliminar una camiseta | `DELETE /api/products/:id` | Bearer JWT |
 | Inspiración de imágenes | `GET /api/inspiration` | Público |
 
-El panel visual muestra estos métodos y rutas. Para las operaciones de escritura envía `Authorization: Bearer <ADMIN_API_KEY>`. La clave se escribe en el panel para esta sesión y no se incluye en el JavaScript público de Vercel. El backend valida los datos y la clave; CORS permite dominios `*.vercel.app` y los dominios locales.
+El panel visual incluye un login exclusivo para administración, sin registro público de clientes. El backend verifica la contraseña con bcrypt y entrega un JWT con una vigencia de ocho horas. El token se guarda únicamente en la sesión actual del navegador; las operaciones de escritura lo envían como `Authorization: Bearer <JWT>`. Configura las credenciales en variables del backend, no en Vercel ni en el código público. CORS permite dominios `*.vercel.app` y los dominios locales.
 
 Los productos iniciales usan fotografías de referencia de Unsplash. La sección **Inspiración** consulta `https://dummyjson.com/products/category/mens-shirts?limit=6` desde el backend y muestra imágenes de camisetas; sus resultados son referencias visuales y no se agregan automáticamente al inventario. Puedes copiar una URL de imagen y pegarla al registrar o editar un producto.
 
@@ -46,18 +49,34 @@ El workflow `.github/workflows/ci.yml` se ejecuta en cada push a `main` y en cad
 Para ejecutar las pruebas desde una terminal, apunta `TEST_DATABASE_URL` a una base de datos PostgreSQL desechable y ejecuta:
 
 ```powershell
-$env:TEST_DATABASE_URL = "postgres://postgres:postgres@localhost:5432/navidad_test"
+$env:TEST_DATABASE_URL = "postgres://navidad:navidad_local@localhost:5432/navidad"
 npm run test:integration --prefix backend
 ```
 
+En local, ejecuta primero `docker compose up -d db`. Las pruebas crean y eliminan su propio producto; la ejecución de GitHub usa una base PostgreSQL temporal aislada.
+
 ### Despliegue automático de la API a AWS
 
-El job de AWS publica la imagen Docker del backend a Amazon ECR, ordena a App Runner desplegar la etiqueta `latest` y comprueba `/api/health`. Para habilitarlo:
+No hace falta crear una máquina EC2. La arquitectura usa RDS para guardar datos, ECR para almacenar la imagen Docker y App Runner para ejecutar la API. Crear estos recursos de AWS es un paso inicial; después, el workflow los actualiza en cada push a `main`.
 
-1. Crea una base RDS PostgreSQL y un repositorio ECR. Crea un servicio App Runner que use la imagen `latest` de ese repositorio, escuche en el puerto `3001` y use un VPC connector para llegar a RDS. Configura el health check en `/api/health`, deja desactivados los despliegues automáticos de ECR y configura en el servicio `DATABASE_URL`, `ADMIN_API_KEY`, `DB_SSL=true` y `CORS_ORIGIN`.
-2. En IAM crea el proveedor OIDC `https://token.actions.githubusercontent.com` y un rol que permita asumirlo solo a `repo:sdairon086/Dairon-Despliegue-:ref:refs/heads/main`, con audiencia `sts.amazonaws.com`. No uses access keys permanentes de AWS en GitHub.
-3. Otorga a ese rol permisos para subir imágenes al repositorio ECR (`ecr:GetAuthorizationToken`, `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, `ecr:PutImage`) y para iniciar/describir/listar operaciones del servicio App Runner (`apprunner:StartDeployment`, `apprunner:DescribeService`, `apprunner:ListOperations`).
-4. En GitHub abre **Settings → Secrets and variables → Actions**. Crea el secret `AWS_ROLE_TO_ASSUME` con el ARN del rol y estas variables:
+1. **Elige una región AWS** y crea RDS: abre **RDS → Create database**, elige PostgreSQL, una configuración de desarrollo adecuada, base `navidad` y acceso público **No**. Guarda el usuario y contraseña de base de datos en AWS Secrets Manager. Revisa los costos antes de crear recursos; RDS y la conectividad de red pueden generar cargos.
+2. **Crea un repositorio privado ECR** llamado, por ejemplo, `navidad-api`.
+3. **Publica la imagen inicial** para que App Runner tenga una imagen que desplegar. Instala AWS CLI, inicia sesión con AWS IAM Identity Center/SSO (`aws configure sso` y luego `aws sso login`) y, desde PowerShell en la carpeta del proyecto, ejecuta reemplazando región y número de cuenta:
+
+   ```powershell
+   $region = "us-east-1"
+   $accountId = "TU_ID_DE_CUENTA_AWS"
+   $repository = "navidad-api"
+   $registry = "$accountId.dkr.ecr.$region.amazonaws.com"
+   aws ecr get-login-password --region $region | docker login --username AWS --password-stdin $registry
+   docker build --platform linux/amd64 -t "$registry/${repository}:latest" .\backend
+   docker push "$registry/${repository}:latest"
+   ```
+
+4. **Crea el servicio App Runner** desde **App Runner → Create service**. Elige ECR y `navidad-api:latest`, crea/selecciona el rol de acceso ECR, configura puerto `3001` y health check `/api/health`. Adjunta un VPC connector hacia RDS; en el security group de RDS permite el puerto `5432` desde el security group del connector, no desde todo Internet. Desactiva el auto-deploy de ECR: el workflow lo inicia después de probar el código. Para que `/api/inspiration` salga a Internet desde subredes privadas hace falta salida NAT, que puede tener costo adicional.
+5. **Configura variables/secretos del servicio App Runner**: `DATABASE_URL`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `JWT_SECRET`, `DB_SSL=true` y `CORS_ORIGIN`. Usa Secrets Manager para la contraseña, la URL de base de datos y el secreto JWT. La contraseña debe tener entre 12 y 72 bytes y el secreto JWT al menos 32 bytes. No uses las credenciales de demostración locales.
+6. **Prepara GitHub OIDC**: en IAM crea el proveedor OIDC `https://token.actions.githubusercontent.com` y un rol cuya confianza permita solo `repo:sdairon086/Dairon-Despliegue-:ref:refs/heads/main`, audiencia `sts.amazonaws.com`. Otorga al rol permisos de subida ECR (`ecr:GetAuthorizationToken`, `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, `ecr:PutImage`) y de despliegue (`apprunner:StartDeployment`, `apprunner:DescribeService`, `apprunner:ListOperations`) limitados a los recursos necesarios.
+7. En GitHub abre **Settings → Secrets and variables → Actions**. Crea el secret `AWS_ROLE_TO_ASSUME` con el ARN del rol y estas variables:
 
    | Variable | Valor |
    | --- | --- |
@@ -66,7 +85,7 @@ El job de AWS publica la imagen Docker del backend a Amazon ECR, ordena a App Ru
    | `APP_RUNNER_SERVICE_ARN` | ARN del servicio App Runner |
    | `AWS_DEPLOY_ENABLED` | `true` |
 
-Con esto, cada push a `main` ejecuta primero las diez pruebas y la compilación. Solo si pasan se publica y despliega la API. Pull requests ejecutan las pruebas y compilaciones, pero nunca despliegan a producción.
+Al guardar estas variables, el próximo push a `main` ejecuta primero las diez pruebas y la compilación. Solo si pasan se publica la imagen en ECR, App Runner recibe la orden de desplegar y Actions verifica `/api/health`. Pull requests ejecutan las pruebas y compilaciones, pero nunca despliegan a producción. No copies credenciales de AWS a GitHub ni las compartas por chat: GitHub usa el rol temporal OIDC.
 
 Después de crear App Runner, copia su URL HTTPS y configúrala como `VITE_API_URL` en **Vercel → Project Settings → Environment Variables**. Configura también en el backend `CORS_ORIGIN` con el dominio de Vercel.
 
@@ -81,12 +100,14 @@ Variables de entorno del servicio de API:
 ```text
 PORT=3001
 DATABASE_URL=postgres://USUARIO:CLAVE@HOST_RDS:5432/navidad
-ADMIN_API_KEY=<secreto aleatorio de al menos 24 caracteres>
+ADMIN_EMAIL=tu-correo-de-admin@example.com
+ADMIN_PASSWORD=<secreto único de 12-72 bytes>
+JWT_SECRET=<secreto aleatorio de al menos 32 bytes>
 CORS_ORIGIN=https://TU-TIENDA.vercel.app
 DB_SSL=true
 ```
 
-Guarda `DATABASE_URL` y `ADMIN_API_KEY` como secretos de AWS, no en Git ni en el frontend. Configura el health check de App Runner como `/api/health`. El servicio debe escuchar en el puerto `3001`. La configuración de red de App Runner debe permitirle conectarse al puerto `5432` de RDS.
+Guarda `DATABASE_URL`, `ADMIN_PASSWORD` y `JWT_SECRET` como secretos de AWS, no en Git ni en el frontend. Configura el health check de App Runner como `/api/health`. El servicio debe escuchar en el puerto `3001`. La configuración de red de App Runner debe permitirle conectarse al puerto `5432` de RDS.
 
 Para preparar la imagen en AWS, crea un repositorio ECR y publica la carpeta `backend` como imagen Docker. El flujo de publicación requiere una identidad de AWS con permisos para ECR; usa un rol de IAM o AWS CloudShell con inicio de sesión de AWS, nunca pegues claves de AWS en el código o en esta conversación. La URL HTTPS asignada a App Runner será la URL de la API.
 

@@ -1,18 +1,42 @@
 import "dotenv/config";
-import crypto from "node:crypto";
+import bcrypt from "bcryptjs";
 import cors from "cors";
 import express from "express";
 import helmet from "helmet";
+import jwt from "jsonwebtoken";
 import pg from "pg";
 
 const { Pool } = pg;
 const port = Number(process.env.PORT || 3001);
-const adminApiKey = process.env.ADMIN_API_KEY;
+const adminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+const adminPassword = process.env.ADMIN_PASSWORD;
+const jwtSecret = process.env.JWT_SECRET;
+const localAdminEmail = "admin@dairon.local";
+const localAdminPassword = "DaironLocal2026!";
+const localJwtSecret = "local-only-change-this-jwt-secret-2026-please-change";
 
-if (!adminApiKey || adminApiKey.length < 24) {
-  throw new Error("ADMIN_API_KEY is required and must be at least 24 characters.");
+if (
+  !adminEmail ||
+  !adminEmail.includes("@") ||
+  !adminPassword ||
+  adminPassword.length < 12 ||
+  Buffer.byteLength(adminPassword, "utf8") > 72 ||
+  !jwtSecret ||
+  Buffer.byteLength(jwtSecret, "utf8") < 32
+) {
+  throw new Error("Set a valid ADMIN_EMAIL, an ADMIN_PASSWORD of 12-72 bytes, and a 32-byte JWT_SECRET.");
 }
 
+if (
+  process.env.NODE_ENV === "production" &&
+  (adminEmail === localAdminEmail ||
+    adminPassword === localAdminPassword ||
+    jwtSecret === localJwtSecret)
+) {
+  throw new Error("Replace the local demo login and JWT secret before running in production.");
+}
+
+const adminPasswordHash = await bcrypt.hash(adminPassword, 12);
 const allowedOrigins = (process.env.CORS_ORIGIN || "http://localhost:5173")
   .split(",")
   .map((origin) => origin.trim())
@@ -122,21 +146,31 @@ async function initializeDatabase() {
 
 function requireAdmin(req, res, next) {
   const authorization = req.get("authorization") || "";
-  const [scheme, suppliedKey] = authorization.split(" ");
+  const [scheme, token] = authorization.split(" ");
 
-  if (scheme !== "Bearer" || !suppliedKey) {
-    res.status(401).json({ error: "Ingresa la clave de administración para modificar productos." });
+  if (scheme !== "Bearer" || !token) {
+    res.status(401).json({ error: "Inicia sesión como administrador para modificar productos." });
     return;
   }
 
-  const expected = Buffer.from(adminApiKey);
-  const supplied = Buffer.from(suppliedKey);
-  if (expected.length !== supplied.length || !crypto.timingSafeEqual(expected, supplied)) {
-    res.status(401).json({ error: "La clave de administración no es válida." });
-    return;
+  try {
+    const payload = jwt.verify(token, jwtSecret, {
+      algorithms: ["HS256"],
+      audience: "noche-buena-admin",
+      issuer: "noche-buena-api",
+    });
+    if (typeof payload === "string" || payload.role !== "admin") {
+      res.status(401).json({ error: "La sesión de administrador no es válida." });
+      return;
+    }
+    next();
+  } catch (error) {
+    if (error instanceof jwt.JsonWebTokenError) {
+      res.status(401).json({ error: "La sesión venció o no es válida. Inicia sesión nuevamente." });
+      return;
+    }
+    next(error);
   }
-
-  next();
 }
 
 function validateProduct(req, res, next) {
@@ -191,6 +225,36 @@ function parseId(req, res, next) {
   req.productId = id;
   next();
 }
+
+app.post("/api/auth/login", async (req, res, next) => {
+  try {
+    const email = typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+    const password = typeof req.body?.password === "string" ? req.body.password : "";
+    const passwordMatches =
+      Buffer.byteLength(password, "utf8") <= 72 &&
+      await bcrypt.compare(password, adminPasswordHash);
+
+    if (email !== adminEmail || !passwordMatches) {
+      res.status(401).json({ error: "Correo o contraseña incorrectos." });
+      return;
+    }
+
+    const token = jwt.sign(
+      { role: "admin" },
+      jwtSecret,
+      {
+        algorithm: "HS256",
+        audience: "noche-buena-admin",
+        expiresIn: "8h",
+        issuer: "noche-buena-api",
+        subject: adminEmail,
+      },
+    );
+    res.json({ token, token_type: "Bearer", expires_in: 28800 });
+  } catch (error) {
+    next(error);
+  }
+});
 
 app.get("/api/health", async (_req, res, next) => {
   try {

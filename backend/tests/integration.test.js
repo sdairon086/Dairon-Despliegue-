@@ -8,7 +8,9 @@ import { fileURLToPath } from "node:url";
 
 const backendDirectory = fileURLToPath(new URL("..", import.meta.url));
 const databaseUrl = process.env.TEST_DATABASE_URL;
-const adminApiKey = "integration-test-admin-key-2026";
+const adminEmail = "admin@example.test";
+const adminPassword = "Integration-Dairon-Password-2026";
+const jwtSecret = "integration-tests-jwt-secret-value-32chars";
 const runId = `${Date.now()}-${process.pid}`;
 const newProduct = {
   name: `Integration tee ${runId}`,
@@ -22,6 +24,7 @@ let apiProcess;
 let apiUrl;
 let existingProductId;
 let createdProductId;
+let adminToken;
 let startupLogs = "";
 
 async function getAvailablePort() {
@@ -63,7 +66,7 @@ async function request(path, options) {
 
 function adminHeaders() {
   return {
-    Authorization: `Bearer ${adminApiKey}`,
+    Authorization: `Bearer ${adminToken}`,
     "Content-Type": "application/json",
   };
 }
@@ -79,9 +82,11 @@ before(async () => {
     cwd: backendDirectory,
     env: {
       ...process.env,
-      ADMIN_API_KEY: adminApiKey,
+      ADMIN_EMAIL: adminEmail,
+      ADMIN_PASSWORD: adminPassword,
       CORS_ORIGIN: "http://localhost:5173",
       DATABASE_URL: databaseUrl,
+      JWT_SECRET: jwtSecret,
       PORT: String(port),
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -145,7 +150,30 @@ test("4. missing product detail returns 404", async () => {
   assert.equal(response.status, 404);
 });
 
-test("5. product creation without the admin key returns 401", async () => {
+test("5. login rejects an incorrect administrator password", async () => {
+  const response = await request("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: adminEmail, password: "wrong-password" }),
+  });
+  assert.equal(response.status, 401);
+});
+
+test("6. login returns a signed administrator token", async () => {
+  const response = await request("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: adminEmail, password: adminPassword }),
+  });
+  assert.equal(response.status, 200);
+  const session = await response.json();
+  assert.equal(session.token_type, "Bearer");
+  assert.equal(session.expires_in, 28800);
+  assert.equal(typeof session.token, "string");
+  adminToken = session.token;
+});
+
+test("7. product creation without a login token returns 401", async () => {
   const response = await request("/api/products", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -154,7 +182,7 @@ test("5. product creation without the admin key returns 401", async () => {
   assert.equal(response.status, 401);
 });
 
-test("6. product creation rejects an invalid price", async () => {
+test("8. product creation rejects an invalid price", async () => {
   const response = await request("/api/products", {
     method: "POST",
     headers: adminHeaders(),
@@ -163,7 +191,7 @@ test("6. product creation rejects an invalid price", async () => {
   assert.equal(response.status, 400);
 });
 
-test("7. product creation persists a valid product", async () => {
+test("9. product create and update require and accept the login token", async () => {
   const response = await request("/api/products", {
     method: "POST",
     headers: adminHeaders(),
@@ -175,40 +203,36 @@ test("7. product creation persists a valid product", async () => {
   assert.equal(Number(product.price), newProduct.price);
   assert.equal(product.stock, newProduct.stock);
   createdProductId = product.id;
-});
 
-test("8. product update without the admin key returns 401", async () => {
-  const response = await request(`/api/products/${createdProductId}`, {
+  const unauthorizedUpdate = await request(`/api/products/${createdProductId}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(newProduct),
   });
-  assert.equal(response.status, 401);
-});
+  assert.equal(unauthorizedUpdate.status, 401);
 
-test("9. product update persists changed values", async () => {
   const updatedProduct = {
     ...newProduct,
     name: `Updated integration tee ${runId}`,
     price: 21.5,
     stock: 8,
   };
-  const response = await request(`/api/products/${createdProductId}`, {
+  const updateResponse = await request(`/api/products/${createdProductId}`, {
     method: "PUT",
     headers: adminHeaders(),
     body: JSON.stringify(updatedProduct),
   });
-  assert.equal(response.status, 200);
-  const product = await response.json();
-  assert.equal(product.name, updatedProduct.name);
-  assert.equal(Number(product.price), updatedProduct.price);
-  assert.equal(product.stock, updatedProduct.stock);
+  assert.equal(updateResponse.status, 200);
+  const updated = await updateResponse.json();
+  assert.equal(updated.name, updatedProduct.name);
+  assert.equal(Number(updated.price), updatedProduct.price);
+  assert.equal(updated.stock, updatedProduct.stock);
 });
 
 test("10. product deletion removes the record", async () => {
   const response = await request(`/api/products/${createdProductId}`, {
     method: "DELETE",
-    headers: { Authorization: `Bearer ${adminApiKey}` },
+    headers: { Authorization: `Bearer ${adminToken}` },
   });
   assert.equal(response.status, 204);
 
