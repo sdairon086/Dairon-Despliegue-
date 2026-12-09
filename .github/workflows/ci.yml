@@ -12,9 +12,23 @@ permissions:
   contents: read
 
 jobs:
-  build:
-    name: Validate and build
+  test:
+    name: Integration tests and build
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: navidad_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d navidad_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
 
     steps:
       - name: Checkout repository
@@ -37,8 +51,103 @@ jobs:
       - name: Check backend syntax
         run: node --check backend/src/server.js
 
+      - name: Run 10 API integration tests
+        run: npm run test:integration --prefix backend
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/navidad_test
+
       - name: Validate Docker Compose
         run: docker compose config --quiet
 
       - name: Build Docker images
         run: docker compose build api web
+
+  deploy-aws:
+    name: Deploy API to AWS App Runner
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ENABLED == 'true'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push API image
+        env:
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+        run: |
+          docker build --platform linux/amd64 \
+            --tag "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA" \
+            --tag "$ECR_REGISTRY/$ECR_REPOSITORY:latest" \
+            backend
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
+          docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
+
+      - name: Start App Runner deployment
+        id: deploy
+        env:
+          APP_RUNNER_SERVICE_ARN: ${{ vars.APP_RUNNER_SERVICE_ARN }}
+        run: |
+          operation_id="$(aws apprunner start-deployment \
+            --service-arn "$APP_RUNNER_SERVICE_ARN" \
+            --query OperationId \
+            --output text)"
+          echo "operation_id=$operation_id" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for App Runner deployment
+        env:
+          APP_RUNNER_SERVICE_ARN: ${{ vars.APP_RUNNER_SERVICE_ARN }}
+          OPERATION_ID: ${{ steps.deploy.outputs.operation_id }}
+        run: |
+          for attempt in $(seq 1 60); do
+            status="$(aws apprunner list-operations \
+              --service-arn "$APP_RUNNER_SERVICE_ARN" \
+              --max-results 10 \
+              --query "OperationSummaryList[?Id=='$OPERATION_ID'].Status | [0]" \
+              --output text)"
+            case "$status" in
+              SUCCEEDED)
+                echo "App Runner deployment succeeded."
+                exit 0
+                ;;
+              FAILED)
+                echo "App Runner deployment failed."
+                exit 1
+                ;;
+            esac
+            sleep 10
+          done
+          echo "Timed out waiting for App Runner deployment."
+          exit 1
+
+      - name: Verify deployed API health
+        env:
+          APP_RUNNER_SERVICE_ARN: ${{ vars.APP_RUNNER_SERVICE_ARN }}
+        run: |
+          service_url="$(aws apprunner describe-service \
+            --service-arn "$APP_RUNNER_SERVICE_ARN" \
+            --query Service.ServiceUrl \
+            --output text)"
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent "https://$service_url/api/health"; then
+              echo "API health check passed."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "API health check failed."
+          exit 1

@@ -41,7 +41,34 @@ Los productos iniciales usan fotografías de referencia de Unsplash. La sección
 
 ## Integración continua en GitHub Actions
 
-El workflow `.github/workflows/ci.yml` se ejecuta en cada push a `main` y en cada pull request hacia `main`. Instala las dependencias, compila el frontend, comprueba la sintaxis de la API, valida Docker Compose y construye las imágenes del backend y el frontend. Los resultados aparecen en la pestaña **Actions** del repositorio. Este workflow valida y construye; no despliega a AWS.
+El workflow `.github/workflows/ci.yml` se ejecuta en cada push a `main` y en cada pull request hacia `main`. Inicia PostgreSQL temporal y ejecuta diez pruebas de integración HTTP contra la API y la base de datos. También compila el frontend, valida Docker Compose y construye las imágenes. Los resultados aparecen en **Actions**. El job de despliegue AWS se omite hasta que se habilite en los ajustes de GitHub.
+
+Para ejecutar las pruebas desde una terminal, apunta `TEST_DATABASE_URL` a una base de datos PostgreSQL desechable y ejecuta:
+
+```powershell
+$env:TEST_DATABASE_URL = "postgres://postgres:postgres@localhost:5432/navidad_test"
+npm run test:integration --prefix backend
+```
+
+### Despliegue automático de la API a AWS
+
+El job de AWS publica la imagen Docker del backend a Amazon ECR, ordena a App Runner desplegar la etiqueta `latest` y comprueba `/api/health`. Para habilitarlo:
+
+1. Crea una base RDS PostgreSQL y un repositorio ECR. Crea un servicio App Runner que use la imagen `latest` de ese repositorio, escuche en el puerto `3001` y use un VPC connector para llegar a RDS. Configura el health check en `/api/health`, deja desactivados los despliegues automáticos de ECR y configura en el servicio `DATABASE_URL`, `ADMIN_API_KEY`, `DB_SSL=true` y `CORS_ORIGIN`.
+2. En IAM crea el proveedor OIDC `https://token.actions.githubusercontent.com` y un rol que permita asumirlo solo a `repo:sdairon086/Dairon-Despliegue-:ref:refs/heads/main`, con audiencia `sts.amazonaws.com`. No uses access keys permanentes de AWS en GitHub.
+3. Otorga a ese rol permisos para subir imágenes al repositorio ECR (`ecr:GetAuthorizationToken`, `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, `ecr:PutImage`) y para iniciar/describir/listar operaciones del servicio App Runner (`apprunner:StartDeployment`, `apprunner:DescribeService`, `apprunner:ListOperations`).
+4. En GitHub abre **Settings → Secrets and variables → Actions**. Crea el secret `AWS_ROLE_TO_ASSUME` con el ARN del rol y estas variables:
+
+   | Variable | Valor |
+   | --- | --- |
+   | `AWS_REGION` | Región AWS del ECR y App Runner, por ejemplo `us-east-1` |
+   | `ECR_REPOSITORY` | Nombre del repositorio ECR |
+   | `APP_RUNNER_SERVICE_ARN` | ARN del servicio App Runner |
+   | `AWS_DEPLOY_ENABLED` | `true` |
+
+Con esto, cada push a `main` ejecuta primero las diez pruebas y la compilación. Solo si pasan se publica y despliega la API. Pull requests ejecutan las pruebas y compilaciones, pero nunca despliegan a producción.
+
+Después de crear App Runner, copia su URL HTTPS y configúrala como `VITE_API_URL` en **Vercel → Project Settings → Environment Variables**. Configura también en el backend `CORS_ORIGIN` con el dominio de Vercel.
 
 ## Despliegue
 
