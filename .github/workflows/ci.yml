@@ -62,8 +62,8 @@ jobs:
       - name: Build Docker images
         run: docker compose build api web
 
-  deploy-aws:
-    name: Deploy API to AWS App Runner
+  deploy-ec2:
+    name: Deploy API to EC2
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.AWS_DEPLOY_ENABLED == 'true'
     needs: test
     runs-on: ubuntu-latest
@@ -81,11 +81,25 @@ jobs:
           role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
           aws-region: ${{ vars.AWS_REGION }}
 
+      - name: Validate deployment settings
+        env:
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          AWS_SECRET_ID: ${{ vars.AWS_SECRET_ID }}
+        run: |
+          for name in AWS_REGION EC2_INSTANCE_ID ECR_REPOSITORY AWS_SECRET_ID; do
+            if [ -z "${!name}" ]; then
+              echo "Missing required GitHub Actions variable: $name"
+              exit 1
+            fi
+          done
+
       - name: Log in to Amazon ECR
         id: ecr
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build and push API image
+      - name: Build and push API image to ECR
         env:
           ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
           ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
@@ -97,57 +111,57 @@ jobs:
           docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$GITHUB_SHA"
           docker push "$ECR_REGISTRY/$ECR_REPOSITORY:latest"
 
-      - name: Start App Runner deployment
-        id: deploy
+      - name: Deploy image to EC2 through Systems Manager
         env:
-          APP_RUNNER_SERVICE_ARN: ${{ vars.APP_RUNNER_SERVICE_ARN }}
+          AWS_REGION: ${{ vars.AWS_REGION }}
+          EC2_INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          AWS_SECRET_ID: ${{ vars.AWS_SECRET_ID }}
+          ECR_REGISTRY: ${{ steps.ecr.outputs.registry }}
+          ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+          IMAGE_TAG: ${{ github.sha }}
         run: |
-          operation_id="$(aws apprunner start-deployment \
-            --service-arn "$APP_RUNNER_SERVICE_ARN" \
-            --query OperationId \
-            --output text)"
-          echo "operation_id=$operation_id" >> "$GITHUB_OUTPUT"
+          {
+            printf 'export AWS_REGION=%q\n' "$AWS_REGION"
+            printf 'export AWS_SECRET_ID=%q\n' "$AWS_SECRET_ID"
+            printf 'export ECR_REGISTRY=%q\n' "$ECR_REGISTRY"
+            printf 'export ECR_REPOSITORY=%q\n' "$ECR_REPOSITORY"
+            printf 'export IMAGE_TAG=%q\n' "$IMAGE_TAG"
+            cat .github/scripts/deploy-ec2.sh
+          } > /tmp/deploy-ec2-ssm.sh
 
-      - name: Wait for App Runner deployment
-        env:
-          APP_RUNNER_SERVICE_ARN: ${{ vars.APP_RUNNER_SERVICE_ARN }}
-          OPERATION_ID: ${{ steps.deploy.outputs.operation_id }}
-        run: |
+          encoded_script="$(base64 -w 0 /tmp/deploy-ec2-ssm.sh)"
+          command="echo $encoded_script | base64 -d | bash"
+          parameters="$(jq -n --arg command "$command" '{commands: [$command]}')"
+          command_id="$(aws ssm send-command \
+            --instance-ids "$EC2_INSTANCE_ID" \
+            --document-name AWS-RunShellScript \
+            --comment "Deploy Noche Buena API ${IMAGE_TAG}" \
+            --parameters "$parameters" \
+            --query Command.CommandId \
+            --output text)"
+
           for attempt in $(seq 1 60); do
-            status="$(aws apprunner list-operations \
-              --service-arn "$APP_RUNNER_SERVICE_ARN" \
-              --max-results 10 \
-              --query "OperationSummaryList[?Id=='$OPERATION_ID'].Status | [0]" \
-              --output text)"
+            status="$(aws ssm get-command-invocation \
+              --command-id "$command_id" \
+              --instance-id "$EC2_INSTANCE_ID" \
+              --query Status \
+              --output text 2>/dev/null || true)"
             case "$status" in
-              SUCCEEDED)
-                echo "App Runner deployment succeeded."
+              Success)
+                echo "EC2 deployment succeeded."
                 exit 0
                 ;;
-              FAILED)
-                echo "App Runner deployment failed."
+              Failed|TimedOut|ExecutionTimedOut|DeliveryTimedOut|Cancelled|Undeliverable|Terminated)
+                echo "EC2 deployment failed with status: $status"
+                aws ssm get-command-invocation \
+                  --command-id "$command_id" \
+                  --instance-id "$EC2_INSTANCE_ID" \
+                  --query StandardErrorContent \
+                  --output text || true
                 exit 1
                 ;;
             esac
-            sleep 10
+            sleep 5
           done
-          echo "Timed out waiting for App Runner deployment."
-          exit 1
-
-      - name: Verify deployed API health
-        env:
-          APP_RUNNER_SERVICE_ARN: ${{ vars.APP_RUNNER_SERVICE_ARN }}
-        run: |
-          service_url="$(aws apprunner describe-service \
-            --service-arn "$APP_RUNNER_SERVICE_ARN" \
-            --query Service.ServiceUrl \
-            --output text)"
-          for attempt in $(seq 1 30); do
-            if curl --fail --silent "https://$service_url/api/health"; then
-              echo "API health check passed."
-              exit 0
-            fi
-            sleep 10
-          done
-          echo "API health check failed."
+          echo "Timed out waiting for the EC2 deployment."
           exit 1

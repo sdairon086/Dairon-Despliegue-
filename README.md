@@ -55,67 +55,67 @@ npm run test:integration --prefix backend
 
 En local, ejecuta primero `docker compose up -d db`. Las pruebas crean y eliminan su propio producto; la ejecución de GitHub usa una base PostgreSQL temporal aislada.
 
-### Despliegue automático de la API a AWS
+### Despliegue automático de la API en EC2
 
-No hace falta crear una máquina EC2. La arquitectura usa RDS para guardar datos, ECR para almacenar la imagen Docker y App Runner para ejecutar la API. Crear estos recursos de AWS es un paso inicial; después, el workflow los actualiza en cada push a `main`.
+El workflow ejecuta las diez pruebas primero. Si pasan en un push a `main` y `AWS_DEPLOY_ENABLED=true`, crea la imagen Docker, la publica en ECR y la instala en EC2 mediante AWS Systems Manager (SSM). GitHub se autentica con OIDC; no se guardan llaves SSH ni access keys en el repositorio. PostgreSQL corre como contenedor en EC2 y usa el volumen Docker `navidad-db`, que sobrevive a los reinicios y actualizaciones de la API. Si se elimina o reemplaza la instancia, ese volumen no sustituye a una copia de seguridad: conserva snapshots de EBS regularmente.
 
-1. **Elige una región AWS** y crea RDS: abre **RDS → Create database**, elige PostgreSQL, una configuración de desarrollo adecuada, base `navidad` y acceso público **No**. Guarda el usuario y contraseña de base de datos en AWS Secrets Manager. Revisa los costos antes de crear recursos; RDS y la conectividad de red pueden generar cargos.
-2. **Crea un repositorio privado ECR** llamado, por ejemplo, `navidad-api`.
-3. **Publica la imagen inicial** para que App Runner tenga una imagen que desplegar. Instala AWS CLI, inicia sesión con AWS IAM Identity Center/SSO (`aws configure sso` y luego `aws sso login`) y, desde PowerShell en la carpeta del proyecto, ejecuta reemplazando región y número de cuenta:
+1. **Crea un repositorio privado de ECR** llamado `navidad-api` en la región elegida (se había indicado `us-east-2`).
+2. **Lanza una instancia EC2** con Amazon Linux 2023, arquitectura x86_64, al menos 2 GiB de RAM y disco EBS gp3 de 20 GiB. Asígnale una dirección IPv4 pública y un security group: no abras PostgreSQL (`5432`) ni el puerto de API (`3001`) a Internet; abre `80`/`443` cuando configures HTTPS. Para administrar la instancia, prefiere SSM; si habilitas SSH (`22`), limita el origen a tu IP.
+3. **Asigna un instance profile a EC2** que incluya `AmazonSSMManagedInstanceCore` y permisos de solo lectura de ECR (`AmazonEC2ContainerRegistryReadOnly`). Añade una política que permita `secretsmanager:GetSecretValue` únicamente para el secreto de esta aplicación. La instancia debe tener salida a Internet para comunicarse con SSM/ECR. Instala e inicia Docker, y comprueba que `aws`, `jq` y `curl` estén disponibles:
 
-   ```powershell
-   $region = "us-east-1"
-   $accountId = "TU_ID_DE_CUENTA_AWS"
-   $repository = "navidad-api"
-   $registry = "$accountId.dkr.ecr.$region.amazonaws.com"
-   aws ecr get-login-password --region $region | docker login --username AWS --password-stdin $registry
-   docker build --platform linux/amd64 -t "$registry/${repository}:latest" .\backend
-   docker push "$registry/${repository}:latest"
+   ```bash
+   sudo dnf install -y docker jq curl
+   sudo systemctl enable --now docker
+   sudo systemctl enable --now amazon-ssm-agent
+   aws --version
+   docker --version
    ```
 
-4. **Crea el servicio App Runner** desde **App Runner → Create service**. Elige ECR y `navidad-api:latest`, crea/selecciona el rol de acceso ECR, configura puerto `3001` y health check `/api/health`. Adjunta un VPC connector hacia RDS; en el security group de RDS permite el puerto `5432` desde el security group del connector, no desde todo Internet. Desactiva el auto-deploy de ECR: el workflow lo inicia después de probar el código. Para que `/api/inspiration` salga a Internet desde subredes privadas hace falta salida NAT, que puede tener costo adicional.
-5. **Configura variables/secretos del servicio App Runner**: `DATABASE_URL`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `JWT_SECRET`, `DB_SSL=true` y `CORS_ORIGIN`. Usa Secrets Manager para la contraseña, la URL de base de datos y el secreto JWT. La contraseña debe tener entre 12 y 72 bytes y el secreto JWT al menos 32 bytes. No uses las credenciales de demostración locales.
-6. **Prepara GitHub OIDC**: en IAM crea el proveedor OIDC `https://token.actions.githubusercontent.com` y un rol cuya confianza permita solo `repo:sdairon086/Dairon-Despliegue-:ref:refs/heads/main`, audiencia `sts.amazonaws.com`. Otorga al rol permisos de subida ECR (`ecr:GetAuthorizationToken`, `ecr:BatchCheckLayerAvailability`, `ecr:InitiateLayerUpload`, `ecr:UploadLayerPart`, `ecr:CompleteLayerUpload`, `ecr:PutImage`) y de despliegue (`apprunner:StartDeployment`, `apprunner:DescribeService`, `apprunner:ListOperations`) limitados a los recursos necesarios.
-7. En GitHub abre **Settings → Secrets and variables → Actions**. Crea el secret `AWS_ROLE_TO_ASSUME` con el ARN del rol y estas variables:
+4. **Crea un secreto en AWS Secrets Manager** con nombre, por ejemplo, `navidad/production`, en formato JSON. Usa un `DB_PASSWORD` URL-safe de al menos 16 caracteres (por ejemplo, generado con `openssl rand -hex 32`), un correo de administrador, una contraseña de administrador de 12-72 caracteres y un `JWT_SECRET` aleatorio de al menos 32 caracteres. No uses las credenciales locales de demostración. La instancia necesita permiso para leer este secreto.
+
+   ```json
+   {
+     "DB_PASSWORD": "REEMPLAZAR_POR_UN_SECRETO_ALEATORIO",
+     "ADMIN_EMAIL": "admin@tu-dominio.com",
+     "ADMIN_PASSWORD": "REEMPLAZAR_POR_UNA_CLAVE_SEGURA",
+     "JWT_SECRET": "REEMPLAZAR_POR_UN_SECRETO_ALEATORIO_DE_32_CARACTERES"
+   }
+   ```
+
+5. **Configura GitHub OIDC** en IAM: proveedor `https://token.actions.githubusercontent.com` con audiencia `sts.amazonaws.com`, y un rol cuya confianza solo permita `repo:sdairon086/Dairon-Despliegue-:ref:refs/heads/main`. El rol de GitHub requiere permiso para publicar en el repositorio ECR y para `ssm:SendCommand` dirigido a la instancia y al documento `AWS-RunShellScript`, además de `ssm:GetCommandInvocation` para esperar y leer el resultado. Limita los recursos de la política a ese repositorio, instancia y documento cuando AWS permita hacerlo.
+6. En GitHub abre **Settings → Secrets and variables → Actions**. Guarda como secreto:
+
+   | Secret | Valor |
+   | --- | --- |
+   | `AWS_ROLE_TO_ASSUME` | ARN del rol IAM de GitHub OIDC |
+
+   Crea estas variables del repositorio:
 
    | Variable | Valor |
    | --- | --- |
-   | `AWS_REGION` | Región AWS del ECR y App Runner, por ejemplo `us-east-1` |
-   | `ECR_REPOSITORY` | Nombre del repositorio ECR |
-   | `APP_RUNNER_SERVICE_ARN` | ARN del servicio App Runner |
+   | `AWS_REGION` | Región de EC2 y ECR, por ejemplo `us-east-2` |
+   | `EC2_INSTANCE_ID` | ID de la instancia, por ejemplo `i-0123456789abcdef0` |
+   | `ECR_REPOSITORY` | `navidad-api` |
+   | `AWS_SECRET_ID` | Nombre o ARN del secreto en Secrets Manager |
    | `AWS_DEPLOY_ENABLED` | `true` |
 
-Al guardar estas variables, el próximo push a `main` ejecuta primero las diez pruebas y la compilación. Solo si pasan se publica la imagen en ECR, App Runner recibe la orden de desplegar y Actions verifica `/api/health`. Pull requests ejecutan las pruebas y compilaciones, pero nunca despliegan a producción. No copies credenciales de AWS a GitHub ni las compartas por chat: GitHub usa el rol temporal OIDC.
+Con esto, cada push a `main` prueba, construye y despliega. En **Actions** verás los jobs `Integration tests and build` y `Deploy API to EC2`; el segundo no corre si fallan las pruebas o si el cambio es un pull request. El paso de despliegue verifica `http://localhost:3001/api/health` dentro de la instancia. No compartas contraseñas, access keys ni tokens por chat o en el código.
 
-Después de crear App Runner, copia su URL HTTPS y configúrala como `VITE_API_URL` en **Vercel → Project Settings → Environment Variables**. Configura también en el backend `CORS_ORIGIN` con el dominio de Vercel.
+La API queda escuchando en el puerto `3001` de la instancia. Para conectarla de forma segura desde la tienda HTTPS de Vercel, configura después un dominio y HTTPS delante de EC2 (por ejemplo, Caddy con un dominio propio) y usa esa URL HTTPS como `VITE_API_URL`. El endpoint HTTP directo de EC2 sirve para validar la instancia, pero los navegadores bloquean llamadas desde Vercel HTTPS hacia una API HTTP.
 
 ## Despliegue
 
 ### 1. Backend y base de datos en AWS
 
-Arquitectura sugerida: imagen Docker en **Amazon ECR**, API en **AWS App Runner** y base persistente **Amazon RDS for PostgreSQL**. Configura RDS en una red privada y un VPC connector de App Runner con acceso desde la API; no expongas PostgreSQL a todo Internet.
+El workflow construye la imagen de `backend`, la almacena en ECR y la despliega por SSM en EC2. PostgreSQL se ejecuta en un contenedor separado y guarda sus datos en el volumen Docker `navidad-db`. El volumen sobrevive al reinicio o recreación de contenedores, pero no protege contra pérdida o eliminación de la instancia; configura snapshots/backups de EBS. Mantén cerrado el puerto `5432`. La conexión local del backend usa `DB_SSL=false`.
 
-Variables de entorno del servicio de API:
-
-```text
-PORT=3001
-DATABASE_URL=postgres://USUARIO:CLAVE@HOST_RDS:5432/navidad
-ADMIN_EMAIL=tu-correo-de-admin@example.com
-ADMIN_PASSWORD=<secreto único de 12-72 bytes>
-JWT_SECRET=<secreto aleatorio de al menos 32 bytes>
-CORS_ORIGIN=https://TU-TIENDA.vercel.app
-DB_SSL=true
-```
-
-Guarda `DATABASE_URL`, `ADMIN_PASSWORD` y `JWT_SECRET` como secretos de AWS, no en Git ni en el frontend. Configura el health check de App Runner como `/api/health`. El servicio debe escuchar en el puerto `3001`. La configuración de red de App Runner debe permitirle conectarse al puerto `5432` de RDS.
-
-Para preparar la imagen en AWS, crea un repositorio ECR y publica la carpeta `backend` como imagen Docker. El flujo de publicación requiere una identidad de AWS con permisos para ECR; usa un rol de IAM o AWS CloudShell con inicio de sesión de AWS, nunca pegues claves de AWS en el código o en esta conversación. La URL HTTPS asignada a App Runner será la URL de la API.
+Para acceder a la API desde el navegador de Vercel, usa HTTPS con un dominio que apunte a EC2 y configura un proxy TLS (por ejemplo Caddy). Luego configura la URL HTTPS como `VITE_API_URL` en Vercel. No pongas credenciales de producción en variables del frontend.
 
 ### 2. Frontend en Vercel
 
 1. Sube este proyecto a un repositorio Git y conéctalo a Vercel.
 2. Selecciona `frontend` como **Root Directory**. Vercel detectará Vite; el comando de compilación es `npm run build` y la carpeta de salida `dist`.
-3. En **Settings → Environment Variables**, agrega `VITE_API_URL` con la URL HTTPS de la API de App Runner, sin `/` al final.
+3. En **Settings → Environment Variables**, agrega `VITE_API_URL` con la URL HTTPS del dominio configurado delante de EC2, sin `/` al final.
 4. Vuelve a desplegar para que la URL de API quede incluida en el build.
 5. Si asignas un dominio propio a la tienda, agrega su origen a `CORS_ORIGIN` en el backend y despliega nuevamente la API.
 
@@ -123,10 +123,10 @@ Para preparar la imagen en AWS, crea un repositorio ECR y publica la carpeta `ba
 
 No me envíes contraseñas, access keys, tokens ni credenciales. Para definir los pasos exactos basta con que me indiques:
 
-1. La región AWS donde quieres alojar el backend y la base de datos (por ejemplo, `us-east-1`).
-2. Si ya tienes una cuenta AWS y acceso para crear ECR, App Runner y RDS; **no** compartas la contraseña.
-3. Si tienes un dominio propio o usarás el dominio gratuito de Vercel.
+1. La región AWS de la instancia y ECR (se había indicado `us-east-2`).
+2. Si ya lanzaste EC2 y el ID de instancia (no compartas credenciales).
+3. Si tienes un dominio propio para configurar HTTPS hacia EC2.
 4. Tu URL final de Vercel cuando esté creada, para restringir el origen de CORS.
 5. La moneda deseada para mostrar precios (la plantilla muestra USD).
 
-Si prefieres otra opción de alojamiento de contenedores en AWS, indícame cuál; App Runner + RDS es la ruta recomendada para empezar con esta estructura.
+No compartas contraseñas, claves de acceso AWS, tokens ni contenido secreto de Secrets Manager.
