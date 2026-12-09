@@ -39,6 +39,10 @@ El panel visual muestra estos métodos y rutas. Para las operaciones de escritur
 
 Los productos iniciales usan fotografías de referencia de Unsplash. La sección **Inspiración** consulta `https://dummyjson.com/products/category/mens-shirts?limit=6` desde el backend y muestra imágenes de camisetas; sus resultados son referencias visuales y no se agregan automáticamente al inventario. Puedes copiar una URL de imagen y pegarla al registrar o editar un producto.
 
+## Integración continua en GitHub Actions
+
+El workflow `.github/workflows/ci.yml` se ejecuta en cada push a `main` y en cada pull request hacia `main`. Instala las dependencias, compila el frontend, comprueba la sintaxis de la API, valida Docker Compose y construye las imágenes del backend y el frontend. Los resultados aparecen en la pestaña **Actions** del repositorio. Este workflow valida y construye; no despliega a AWS.
+
 ## Despliegue
 
 ### 1. Backend y base de datos en AWS
