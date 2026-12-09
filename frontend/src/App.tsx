@@ -58,8 +58,14 @@ const emptyForm: ProductForm = {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`${API_URL}${path}`, init);
-  } catch {
+    response = await fetch(`${API_URL}${path}`, {
+      ...init,
+      signal: init?.signal ?? AbortSignal.timeout(10000),
+    });
+  } catch (error) {
+    if (error instanceof DOMException && error.name === "TimeoutError") {
+      throw new Error("La API no respondió en 10 segundos. Verifica VITE_API_URL y que el backend esté activo.");
+    }
     throw new Error("No pudimos conectar con la API. Revisa que el backend esté disponible.");
   }
 
