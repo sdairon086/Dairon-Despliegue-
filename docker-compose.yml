@@ -1,0 +1,43 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: navidad
+      POSTGRES_USER: navidad
+      POSTGRES_PASSWORD: navidad_local
+    ports:
+      - "5432:5432"
+    volumes:
+      - navidad-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U navidad -d navidad"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: ./backend
+    environment:
+      PORT: 3001
+      DATABASE_URL: postgres://navidad:navidad_local@db:5432/navidad
+      ADMIN_API_KEY: ${ADMIN_API_KEY:-local-only-change-this-admin-key-2026}
+      CORS_ORIGIN: http://localhost:5173,http://localhost:8080
+    ports:
+      - "3001:3001"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: http://localhost:3001
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+
+volumes:
+  navidad-db:
