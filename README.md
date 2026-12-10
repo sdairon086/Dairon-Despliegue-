@@ -60,13 +60,17 @@ En local, ejecuta primero `docker compose up -d db`. Las pruebas crean y elimina
 El workflow ejecuta las diez pruebas primero. Si pasan en un push a `main` y `AWS_DEPLOY_ENABLED=true`, crea la imagen Docker, la publica en ECR y la instala en EC2 mediante AWS Systems Manager (SSM). GitHub se autentica con OIDC; no se guardan llaves SSH ni access keys en el repositorio. PostgreSQL corre como contenedor en EC2 y usa el volumen Docker `navidad-db`, que sobrevive a los reinicios y actualizaciones de la API. Si se elimina o reemplaza la instancia, ese volumen no sustituye a una copia de seguridad: conserva snapshots de EBS regularmente.
 
 1. **Crea un repositorio privado de ECR** llamado `navidad-api` en la región elegida (se había indicado `us-east-2`).
-2. **Lanza una instancia EC2** con Amazon Linux 2023, arquitectura x86_64, al menos 2 GiB de RAM y disco EBS gp3 de 20 GiB. Asígnale una dirección IPv4 pública y un security group: no abras PostgreSQL (`5432`) ni el puerto de API (`3001`) a Internet; abre `80`/`443` cuando configures HTTPS. Para administrar la instancia, prefiere SSM; si habilitas SSH (`22`), limita el origen a tu IP.
+2. **Lanza una instancia EC2** con Ubuntu Server 24.04 LTS, arquitectura x86_64, al menos 2 GiB de RAM y disco EBS gp3 de 20 GiB. Asígnale una dirección IPv4 pública y un security group: no abras PostgreSQL (`5432`) ni el puerto de API (`3001`) a Internet; abre `80`/`443` cuando configures HTTPS. Para administrar la instancia, prefiere SSM; si habilitas SSH (`22`), limita el origen a tu IP.
 3. **Asigna un instance profile a EC2** que incluya `AmazonSSMManagedInstanceCore` y permisos de solo lectura de ECR (`AmazonEC2ContainerRegistryReadOnly`). Añade una política que permita `secretsmanager:GetSecretValue` únicamente para el secreto de esta aplicación. La instancia debe tener salida a Internet para comunicarse con SSM/ECR. Instala e inicia Docker, y comprueba que `aws`, `jq` y `curl` estén disponibles:
 
    ```bash
-   sudo dnf install -y docker jq curl
+   sudo apt-get update
+   sudo apt-get install -y docker.io jq curl awscli
    sudo systemctl enable --now docker
-   sudo systemctl enable --now amazon-ssm-agent
+   if ! snap list amazon-ssm-agent >/dev/null 2>&1; then
+     sudo snap install amazon-ssm-agent --classic
+   fi
+   sudo snap start amazon-ssm-agent
    aws --version
    docker --version
    ```
